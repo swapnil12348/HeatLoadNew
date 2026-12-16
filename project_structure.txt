@@ -35,13 +35,24 @@
 │   │   │   └── project/
 │   │   │   │   └── projectSlice.ts
 │   │   │   └── results/
+│   │   │   │   └── steps/
+│   │   │   │   │   └── computeDerivedSeasonals.ts
+│   │   │   │   │   └── computeEshf.ts
+│   │   │   │   │   └── computeGrandTotal.ts
+│   │   │   │   │   └── computeReheat.ts
+│   │   │   │   │   └── resolveAdp.ts
 │   │   │   │   └── airQuantities.ts
+│   │   │   │   └── assembleRdsRow.ts
+│   │   │   │   └── checkFigure.ts
+│   │   │   │   └── computeRdsRow.ts
 │   │   │   │   └── heatingHumid.ts
-│   │   │   │   └── outdoorAirLoad.js
-│   │   │   │   └── pipeSizing.js
-│   │   │   │   └── psychroStatePoints.js
-│   │   │   │   └── rdsSelector.js
-│   │   │   │   └── seasonalLoads.js
+│   │   │   │   └── outdoorAirLoad.ts
+│   │   │   │   └── pipeSizing.ts
+│   │   │   │   └── psychroStatePoints.ts
+│   │   │   │   └── rdsLogging.ts
+│   │   │   │   └── rdsSelector.ts
+│   │   │   │   └── rdsTypes.ts
+│   │   │   │   └── seasonalLoads.ts
 │   │   │   └── room/
 │   │   │   │   └── AhuAssignment.jsx
 │   │   │   │   └── roomActions.js
@@ -75,19 +86,21 @@
 │   │   │   └── ResultsPage.jsx
 │   │   │   └── RoomConfig.jsx
 │   │   └── utils/
-│   │   │   └── envelopeAggregator.js
-│   │   │   └── envelopeCalc.js
-│   │   │   └── envelopeHelpers.js
-│   │   │   └── glazingCalc.js
-│   │   │   └── isoValidation.js
-│   │   │   └── psychro.js
-│   │   │   └── psychroValidation.js
+│   │   │   └── envelopeAggregator.ts
+│   │   │   └── envelopeCalc.ts
+│   │   │   └── envelopeHelpers.ts
+│   │   │   └── generateId.ts
+│   │   │   └── glazingCalc.ts
+│   │   │   └── isoValidation.ts
+│   │   │   └── psychro.ts
+│   │   │   └── psychroValidation.ts
 │   │   │   └── types.ts
 │   │   │   └── units.ts
 │   │   └── App.css
 │   │   └── App.jsx
 │   │   └── index.css
 │   │   └── main.jsx
+│   │   └── smoke.test.ts
 │   └── .gitignore
 │   └── eslint.config.js
 │   └── index.html
@@ -97,6 +110,9 @@
 │   └── tsconfig.node.json
 │   └── vercel.json
 │   └── vite.config.js
+│   └── vitest.config.ts
+└── documentation.pdf
+└── documentation.tex
 └── package-lock.json
 └── package.json
 └── vercel.json

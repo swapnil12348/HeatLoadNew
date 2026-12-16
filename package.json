@@ -8,5 +8,10 @@
   },
   "devDependencies": {
     "eslint-plugin-react": "^7.37.5"
-  }
+  },
+  "scripts": {
+    "test": "vitest",
+"test:run": "vitest run",
+"typecheck": "tsc --noEmit"
+}
 }
