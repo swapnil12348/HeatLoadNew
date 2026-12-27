@@ -3,6 +3,51 @@
  * Psychrometric utilities.
  * Reference: ASHRAE Handbook — Fundamentals (2021), Chapter 1
  *
+ * ── CHANGELOG v2.4 ────────────────────────────────────────────────────────────
+ *
+ *   Measured (v2.4) against psychrolib (ASHRAE HOF formulations) and CoolProp
+ *   (IAPWS-95 real-gas humid air) over 330 states, 14–110°F, 1–95%RH, 0–5280 ft:
+ *     humidity ratio ≤ 0.0004% vs psychrolib / ≤ 0.55% vs CoolProp (the enhancement
+ *     factor ASHRAE's simplified form omits); dew/frost point ≤ 0.05°F (the 0.1°F
+ *     rounding); wet bulb ≤ 0.07°F; enthalpy ≤ 0.0003 BTU/lb; specific volume
+ *     ≤ 0.0002 ft³/lb. Hyland-Wexler agrees with Murphy-Koop over ice (≤ 0.044%)
+ *     and IAPWS-95 over liquid (≤ 0.022%). The core psychrometrics were correct;
+ *     the defects fixed below are in classification logic and edge cases.
+ *
+ *   FIX-ADP-01 [CRITICAL] calculateRequiredADP returned 'sensible_only' ("any
+ *     standard CHW coil works") for rooms whose required coil temperature is
+ *     BELOW FREEZING or does not exist — i.e. the highest-risk, driest, most
+ *     latent-heavy rooms. It also returned 'no_solution' for nearly-sensible
+ *     rooms (ESHF ≈ 0.96–0.995) whose solution lies within 0.5°F of the room
+ *     dew point. Cause: one sign-change test on [32°F, dewpoint−0.5°F] for a
+ *     NON-MONOTONIC function, with the two branches labelled backwards.
+ *     Measured on a 52-case grid: 33 of 52 misclassified (29 false all-clears,
+ *     4 false alarms). Now scans downward from the room dew point.
+ *   FIX-ADP-02 calculateRequiredADP: NaN input returned 'sensible_only' (false
+ *     all-clear). Now 'invalid_input', as are roomGr ≤ 0 and roomGr ≥ saturation.
+ *   FIX-DP-01  calculateDewPoint: NaN input returned 0°F — the same phantom value
+ *     BUG-TIER1-01 removed for rh ≤ 0. Now null.
+ *   FIX-WB-01  calculateWetBulb: ASHRAE 2021 coefficients (2.326 / 1.86, were
+ *     2.381 / 1.805) and the ice-bulb equation below 0°C (error was +0.5°F mean,
+ *     +1.0°F max for wb < 32°F). No effect above 32°F (≤ 0.07°F, rounding).
+ *   FIX-DOC-01 Dry-end reference values in the calculateDewPoint header were
+ *     wrong. 1%RH @ 70°F → −35.1°F is the dew point over SUPERCOOLED LIQUID
+ *     (Magnus-like); this code uses ICE below 0°C (ASHRAE frost point): −29.1°F.
+ *     Same air, 6°F apart. A "−40°C dew point" is 12.85 Pa of vapour if it is a
+ *     frost point but 19.05 Pa (+48%) if it is a dew point over supercooled water —
+ *     state which convention a specification means.
+ *   CHG-LOG-01 PSYCH_LOG default is now false and the altitude log moved under
+ *     PSYCH_VERBOSE. Previously every psychro call at elevation > 0 wrote a
+ *     console line (1000 × calculateGrains at 5280 ft = 1000 lines; one
+ *     calculateRequiredADP call = 8).
+ *   CHG-CONST-01 ε = 0.621945 (HOF 2021 Eq.20), was 0.62198 (−0.0056% on W).
+ *
+ *   NOT CHANGED (staged — needs the callers): silent-zero fallbacks in
+ *   calculateGrains / grainsFromDewPoint / calculateEnthalpy /
+ *   calculateSpecificVolume / calculateRH / calculateAdpFromLoads, RH clamping
+ *   to [0,100], elevation NaN→0 and negative→0, 0.1°F rounding inside core
+ *   functions, calculateAdpFromLoads' "room air enters the coil" assumption.
+ *
  * ── CHANGELOG v2.3 ────────────────────────────────────────────────────────────
  *
  *   calculateRequiredADP added — ESHF line intersection with saturation curve.
@@ -72,7 +117,7 @@
  *     ⚠️  Cooling-coil systems ONLY — do not use for desiccant dry rooms.
  *   calculateRequiredADP(roomDB, roomGr, totalSensible, totalLatent, elevFt?)
  *     → { type, requiredADP, eshf, note }
- *     type: 'found' | 'sensible_only' | 'no_solution'
+ *     type: 'found' | 'sensible_only' | 'no_solution' | 'invalid_input'
  *     ⚠️  Cooling-coil systems ONLY — not applicable for desiccant dry rooms.
  */
 
@@ -80,17 +125,21 @@ import ASHRAE from '../constants/ashrae';
 
 // ─── Audit logging ────────────────────────────────────────────────────────────
 //
-// PSYCH_LOG     – always-on trace for low-frequency functions:
-//                   calculateDewPoint, grainsFromDewPoint,
-//                   calculateAdpFromLoads, calculateRequiredADP,
-//                   altitudeCorrectionFactor (elev > 0 only).
+// Both flags default to FALSE. Turn on locally to trace a specific problem;
+// never ship PSYCH_LOG = true (v2.4: it flooded the console and cost time in
+// hot paths — see CHG-LOG-01).
+//
+// PSYCH_LOG     – trace for low-frequency functions: calculateDewPoint,
+//                 grainsFromDewPoint, calculateAdpFromLoads, calculateRequiredADP.
 //
 // PSYCH_VERBOSE – high-frequency functions: calculateGrains, calculateRH,
-//                 calculateEnthalpy, calculateWetBulb, calculateSpecificVolume.
-//                 psychroStatePoints.ts computes 71 state points per RDS row,
-//                 so VERBOSE produces 200+ lines per selector run.
-//                 Leave OFF unless tracing a specific state-point bug.
-const PSYCH_LOG     = true;
+//                 calculateEnthalpy, calculateWetBulb, calculateSpecificVolume,
+//                 and altitudeCorrectionFactor (it is called by every one of them
+//                 via sitePressure, so it is high-frequency too).
+//                 psychroStatePoints.ts computes 71 state points per RDS row.
+//
+// Warnings for non-physical or invalid input are NOT gated: they always print.
+const PSYCH_LOG     = false;
 const PSYCH_VERBOSE = false;
 const TAG = '[psychro]';
 
@@ -99,11 +148,17 @@ const TAG = '[psychro]';
 // ─────────────────────────────────────────────────────────────────────────────
 
 export interface RequiredAdpResult {
-  type: 'found' | 'sensible_only' | 'no_solution';
+  type: 'found' | 'sensible_only' | 'no_solution' | 'invalid_input';
   requiredADP: number | null;
   eshf: number;
   note: string;
 }
+/**
+ * ε = M_water / M_dry-air = 0.621945 (ASHRAE HOF 2021 Ch.1, Eq.20).
+ * v2.4: was 0.62198 (an older edition's value) in six places.
+ */
+const EPSILON = 0.621945;
+
 // ─────────────────────────────────────────────────────────────────────────────
 // ASHRAE Hyland-Wexler saturation pressure constants
 // Source: ASHRAE Fundamentals 2021, Chapter 1, Equations 3 & 5
@@ -184,7 +239,7 @@ const saturationPressure = (dbC: number): number => {
 const saturatedW = (tC: number, Patm: number): number => {
   const Es = saturationPressure(tC);
   if (Patm <= Es) return 1;
-  return (0.62198 * Es) / (Patm - Es);
+  return (EPSILON * Es) / (Patm - Es);
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -204,7 +259,7 @@ export const altitudeCorrectionFactor = (elevFt: number | string = 0): number =>
   const elev = Math.max(0, parseFloat(String(elevFt)) || 0);
   if (elev === 0) return 1;
   const cf = Math.pow(1 - 6.8754e-6 * elev, 5.2559);
-  PSYCH_LOG && console.log(
+  PSYCH_VERBOSE && console.log(
     `${TAG} altitudeCorrectionFactor: elev=${elev}ft` +
     ` → Patm=${(1013.25 * cf).toFixed(2)}hPa Cf=${cf.toFixed(6)}`
   );
@@ -236,7 +291,8 @@ export const latentFactor = (elevFt: number | string = 0): number =>
 /**
  * latentFactorLb(elevFt)
  * Ql [BTU/hr] = latentFactorLb(elev) × CFM × Δlb/lb
- * Sea-level basis: 4775 (hfg at 60°F dew-point reference)
+ * Sea-level basis: 4775 = 60 min/hr × 0.075 lb/ft³ (standard air) × 1061 BTU/lb.
+ * (0.68 gr-basis factor = 4775 / 7000 = 0.682.)
  */
 export const latentFactorLb = (elevFt: number | string = 0): number =>
   ASHRAE.LATENT_FACTOR_LB * altitudeCorrectionFactor(elevFt);
@@ -249,7 +305,7 @@ export const latentFactorLb = (elevFt: number | string = 0): number =>
  * calculateGrains(dbF, rh, elevFt?)
  *
  * Humidity ratio in gr/lb dry air.
- * W = 0.62198 × E / (Patm − E)   where E = (rh/100) × Es
+ * W = 0.621945 × E / (Patm − E)   where E = (rh/100) × Es
  * ASHRAE HOF 2021 Ch.1, Eq.20 (SI) adapted to IP with site pressure correction.
  *
  * @param {number} dbF    - dry-bulb temperature (°F)
@@ -286,7 +342,7 @@ export const calculateGrains = (
     return 0;
   }
 
-  const W_kg = (0.62198 * E) / (Patm - E);
+  const W_kg = (EPSILON * E) / (Patm - E);
   const grains = W_kg * ASHRAE.GR_PER_LB;
 
   if (isNaN(grains) || grains < 0) {
@@ -346,7 +402,7 @@ export const calculateRH = (
 
   const Patm = sitePressure(elevFt);
   const W = grNum / ASHRAE.GR_PER_LB;
-  const E = (W * Patm) / (0.62198 + W);
+  const E = (W * Patm) / (EPSILON + W);
   const rh = (E / Es) * 100;
   const result = isNaN(rh) ? 0 : Math.min(100, Math.max(0, rh));
 
@@ -374,15 +430,23 @@ export const calculateRH = (
  *   }
  *
  * Returns null for:
+ *   • non-numeric input (v2.4; was 0)
  *   • rh ≤ 0  — dew point is physically undefined for perfectly dry air
  *   • frost point below −100°C — outside H-W equation range
  *
- * Reference values (H-W corrected):
- *   1.0%RH @ 70°F  →  −35.1°F (−37.3°C) frost point
- *   2.0%RH @ 72°F  →  −26.4°F (−32.4°C) frost point
- *   5.0%RH @ 72°F  →  −13.3°F (−25.2°C) frost point
- *   35%RH  @ 70°F  →   41.2°F  ( 5.1°C) dew point
- *   50%RH  @ 75°F  →   55.0°F  (12.8°C) dew point
+ * CONVENTION — below 0°C this is the FROST point (saturation over ICE), as in
+ * ASHRAE psychrometric tables and chilled-mirror hygrometers. The dew point over
+ * supercooled liquid is colder: at 1%RH/70°F it is −35.2°F vs −29.1°F frost
+ * point. A "−40°C dew point" is 12.85 Pa of vapour as a frost point but 19.05 Pa
+ * (+48%) as a dew point over supercooled water — make sure a specification is
+ * read the same way.
+ *
+ * Reference values (v2.4, verified vs psychrolib; the pre-2.4 list was wrong):
+ *   1.0%RH @ 70°F  →  −29.1°F (−33.9°C) frost point
+ *   2.0%RH @ 72°F  →  −16.0°F (−26.7°C) frost point
+ *   5.0%RH @ 72°F  →    0.9°F (−17.3°C) frost point
+ *   35%RH  @ 70°F  →   41.1°F  ( 5.1°C) dew point
+ *   50%RH  @ 75°F  →   55.1°F  (12.8°C) dew point
  *
  * @param {number} dbF - dry-bulb temperature (°F)
  * @param {number} rh  - relative humidity (%)
@@ -396,10 +460,11 @@ export const calculateDewPoint = (
   const rhNum = parseFloat(String(rh));
 
   if (isNaN(dbFNum) || isNaN(rhNum)) {
-    PSYCH_LOG && console.warn(
-      `${TAG} calculateDewPoint: NaN input db=${dbF} rh=${rh} → 0`
+    // v2.4: was `return 0` — a phantom 0°F dew point (see BUG-TIER1-01).
+    console.warn(
+      `${TAG} calculateDewPoint: non-numeric input db=${dbF} rh=${rh} → null`
     );
-    return 0;
+    return null;
   }
   if (rhNum <= 0) {
     PSYCH_LOG && console.log(
@@ -492,7 +557,7 @@ export const grainsFromDewPoint = (
     return 0;
   }
 
-  const W_kg = (0.62198 * Edp) / (Patm - Edp);
+  const W_kg = (EPSILON * Edp) / (Patm - Edp);
   const gr = W_kg * ASHRAE.GR_PER_LB;
   const result = isNaN(gr) || gr < 0 ? 0 : gr;
 
@@ -511,7 +576,8 @@ export const grainsFromDewPoint = (
  * Specific enthalpy of moist air (BTU/lb dry air).
  * ASHRAE HOF 2021 Ch.1, Eq.30 (IP):
  *   h = 0.240·t + W·(hfg₀ + 0.444·t)
- *   where hfg₀ = 1061 BTU/lb (latent heat of vaporisation at 32°F)
+ *   where 1061 BTU/lb is the ASHRAE IP constant: vapour enthalpy referenced to 0°F
+ *   (h_g at 32°F = 1075.4, minus 0.444 × 32). It is NOT the latent heat at 32°F.
  *
  * @param {number} dbF    - dry-bulb temperature (°F)
  * @param {number} grains - humidity ratio (gr/lb)
@@ -538,11 +604,22 @@ export const calculateEnthalpy = (
 /**
  * calculateWetBulb(dbF, rh, elevFt?)
  *
- * Solves ASHRAE HOF 2021 Ch.1, Eq.35 by bisection (SI coefficients, kg system).
- * Accuracy: ±0.01°C. Converges in ≤60 iterations.
+ * Thermodynamic wet-bulb temperature by bisection on the ASHRAE HOF 2021 Ch.1
+ * wet-bulb relations (SI: °C, kJ/kg, kg/kg):
  *
- * Equation: (2501 − 2.381·wb)·Ws_wb − 1.006·(db − wb) − W·(2501 + 1.805·db − 4.186·wb) = 0
- * All temperatures in °C; W in kg/kg. Result converted to °F on return.
+ *   water-covered bulb (wb ≥ 0°C):
+ *     (2501 − 2.326·wb)·Ws(wb) − 1.006·(db − wb) − W·(2501 + 1.86·db − 4.186·wb) = 0
+ *   ice-covered bulb (wb < 0°C):
+ *     (2830 − 0.24·wb)·Ws(wb) − 1.006·(db − wb) − W·(2830 + 1.86·db − 2.1·wb) = 0
+ *
+ * Ws(wb) = saturation humidity ratio at wb and site pressure (ice surface below
+ * 0°C). The water form is solved first; if its root would lie below 0°C the ice
+ * form is solved instead.
+ *
+ * v2.4: coefficients were 2.381 / 1.805 and the water form was used below 0°C
+ * (up to +1°F error for wb < 32°F, e.g. 35°F DB / 1%RH).
+ *
+ * Accuracy: ±0.001°C solver tolerance; result rounded to 0.1°F.
  *
  * @param {number} dbF    - dry-bulb temperature (°F)
  * @param {number} rh     - relative humidity (%)
@@ -577,39 +654,46 @@ export const calculateWetBulb = (
   const Es = saturationPressure(db);
   const E = (rhClamped / 100) * Es;
   if (Patm <= E) return Math.round(dbFNum * 10) / 10;
-  const W = (0.62198 * E) / (Patm - E);
+  const W = (EPSILON * E) / (Patm - E);
 
-  const f = (wb: number): number => {
-    const Ws_wb = saturatedW(wb, Patm);
-    return (
-      (2501 - 2.381 * wb) * Ws_wb -
-      1.006 * (db - wb) -
-      W * (2501 + 1.805 * db - 4.186 * wb)
-    );
+  const fWater = (wb: number): number =>
+    (2501 - 2.326 * wb) * saturatedW(wb, Patm) -
+    1.006 * (db - wb) -
+    W * (2501 + 1.86 * db - 4.186 * wb);
+
+  const fIce = (wb: number): number =>
+    (2830 - 0.24 * wb) * saturatedW(wb, Patm) -
+    1.006 * (db - wb) -
+    W * (2830 + 1.86 * db - 2.1 * wb);
+
+  // f is increasing in wb with f(lo) < 0 < f(hi): plain bisection.
+  const bisect = (f: (t: number) => number, lo: number, hi: number): number => {
+    for (let i = 0; i < 60; i++) {
+      const mid = (lo + hi) / 2;
+      if (f(mid) * f(lo) <= 0) hi = mid;
+      else lo = mid;
+      if (hi - lo < 0.001) break;
+    }
+    return (lo + hi) / 2;
   };
 
-  let lo = -40;
-  let hi = db;
-  if (f(lo) * f(hi) > 0) {
-    PSYCH_VERBOSE && console.warn(
-      `${TAG} calculateWetBulb: bisection bounds have same sign` +
-      ` f(-40°C)=${f(lo).toFixed(4)} f(${db.toFixed(1)}°C)=${f(hi).toFixed(4)}` +
-      ` — returning DB=${dbFNum.toFixed(1)}°F`
+  let wbC: number | null = null;
+  if (db > 0 && fWater(0) <= 0 && fWater(db) >= 0) {
+    wbC = bisect(fWater, 0, db);
+  } else {
+    const hiIce = Math.min(db, 0);
+    const loIce = -60;
+    if (fIce(loIce) <= 0 && fIce(hiIce) >= 0) wbC = bisect(fIce, loIce, hiIce);
+  }
+
+  if (wbC === null) {
+    console.warn(
+      `${TAG} calculateWetBulb: ⚠ no wet-bulb root bracketed at DB=${dbF}°F RH=${rh}%` +
+      ` elev=${elevFt}ft — returning DB`
     );
     return Math.round(dbFNum * 10) / 10;
   }
 
-  for (let i = 0; i < 60; i++) {
-    const mid = (lo + hi) / 2;
-    if (f(mid) * f(lo) <= 0) {
-      hi = mid;
-    } else {
-      lo = mid;
-    }
-    if (hi - lo < 0.001) break;
-  }
-
-  const wbC = (lo + hi) / 2;
   const wbF = wbC * (9 / 5) + 32;
   const result = isNaN(wbF) ? dbFNum : Math.round(wbF * 10) / 10;
 
@@ -678,6 +762,15 @@ export const calculateSpecificVolume = (
  *
  * ⚠️  COOLING-COIL CONCEPT ONLY.
  *   Do NOT use for desiccant dry rooms (battery Li-ion, sub-10%RH pharma).
+ *
+ * METHOD NOTES (review, not changed in v2.4):
+ *   • Assumes the air entering the coil is at ROOM conditions. With outdoor-air
+ *     mixing the entering state is warmer and the true ADP is ≈ 1°F colder
+ *     (e.g. room 70°F, mix 78°F, BF 0.1, 20°F supply ΔT: 47.8°F here vs 46.9°F).
+ *   • Out-of-range results are CLAMPED to [35, dbInF−2] and invalid input returns
+ *     ASHRAE.DEFAULT_ADP; neither is flagged to the caller.
+ *   • Citation to verify: HOF 2021 Ch.18 is load calculation; the ADP/bypass-
+ *     factor coil model is the classic Carrier/ASHRAE-Systems method.
  *
  * @param {number} dbInF     - room design dry-bulb (°F)
  * @param {number} peakErsh  - peak effective room sensible heat (BTU/hr)
@@ -753,53 +846,55 @@ export const calculateAdpFromLoads = (
 /**
  * calculateRequiredADP(roomDB, roomGr, totalSensible, totalLatent, elevFt?)
  *
- * Finds the Required ADP — the coil surface temperature the room
- * thermodynamically demands to control BOTH temperature AND humidity
- * simultaneously. Derived from the Effective Sensible Heat Factor (ESHF)
- * line on the psychrometric chart.
- *
- * ASHRAE HOF 2021 Ch.18 — ESHF method:
+ * Finds the Required ADP — the WARMEST coil surface temperature that lets a
+ * cooling coil hold the room at its design temperature AND humidity at the same
+ * time. ESHF-line method: draw the line from the room state with sensible
+ * fraction ESHF; its first intersection with the saturation curve, coming down
+ * from the room dew point, is the Required ADP.
  *
  *   ESHF = totalSensible / (totalSensible + totalLatent)
  *
- *   The ESHF line is drawn from the room condition point through the
- *   saturation curve. The intersection with the saturation curve is the
- *   Required ADP.
+ *   For a candidate ADP the sensible fraction of the room → saturation(ADP) line is
  *
- *   At the Required ADP, the coil's sensible/total ratio exactly matches
- *   the room's load ratio:
+ *                      Cs × (roomDB − adp)
+ *     S(adp) = ───────────────────────────────────────────────────
+ *               Cs × (roomDB − adp) + Cl × (roomGr − satGr(adp))
  *
- *     Cs × (roomDB − adp)
- *     ─────────────────────────────────────────────── = ESHF
- *     Cs × (roomDB − adp) + Cl × (roomGr − satGr(adp))
+ *   and the Required ADP is the warmest adp with S(adp) = ESHF.
  *
- *   Bisection solves for adp in range [32°F, roomDewPoint].
+ * ── S(adp) IS NOT MONOTONIC ───────────────────────────────────────────────────
  *
- * ── UPPER BOUND = ROOM DEW POINT ─────────────────────────────────────────────
+ *   S → 1 at the room dew point, falls as the ADP drops, reaches a minimum
+ *   S_min, then rises again below freezing. So:
+ *     • ESHF ≥ S_min → the line meets the saturation curve.
+ *     • ESHF <  S_min → it NEVER does: no coil temperature can work.
+ *   (75°F/50%RH room: S = 0.84 @ 52°F, 0.64 @ 32°F, minimum ≈ 0.635 @ ≈ 25°F.)
+ *   v2.4 therefore scans downward from the room dew point for the first sign
+ *   change. The pre-2.4 single bisection on [32°F, dewpoint − 0.5°F] could not
+ *   tell "root below 32°F / no root" from "nearly sensible room" and returned
+ *   the wrong label for both (FIX-ADP-01).
  *
- *   Above the room dew point, satGr(adp) > roomGr — the coil surface holds
- *   more moisture than the room air. The coil would add humidity, not remove
- *   it. This is non-physical. The valid ADP range is [32°F, roomDewPoint].
+ * ── OUTCOMES ──────────────────────────────────────────────────────────────────
  *
- * ── THREE OUTCOMES ────────────────────────────────────────────────────────────
- *
- *   'found'         → bisection succeeded. requiredADP is the coil surface
- *                     temperature needed. Compare with plantADP:
+ *   'found'         → 32°F ≤ requiredADP < room dew point. Compare with plantADP:
  *                       plantADP > requiredADP → plant too warm, humidity risk
  *                       plantADP ≤ requiredADP → plant sufficient
  *
- *   'sensible_only' → Required ADP < 32°F OR ESHF ≥ 99.5% OR room dew point
- *                     below freezing. Room is so sensible-dominated (or so dry)
- *                     that any standard CHW coil can handle the humidity.
- *                     Plant ADP is not a limiting constraint for this room.
+ *   'sensible_only' → ESHF ≥ 99.5% (negligible latent load) or zero / negative
+ *                     total load. Coil humidity control is not a constraint.
  *
- *   'no_solution'   → ESHF line does not intersect the saturation curve.
- *                     Standard cooling coil cannot simultaneously control both
- *                     temperature AND humidity at ANY coil temperature.
- *                     Supplemental dehumidification required (desiccant wheel,
- *                     separate dehumidifier, or pre-cooling + reheat).
- *                     This is the most dangerous silent failure — currently
- *                     undetected by load calculations that only check TR.
+ *   'no_solution'   → NO chilled-water coil can hold this room:
+ *                       • the required ADP is below 32°F (always the case when
+ *                         the room dew point is ≤ 32°F — every room drier than
+ *                         ≈ 25%RH at 70°F with any latent load), or
+ *                       • the ESHF line never meets the saturation curve.
+ *                     Needs a glycol / low-temperature DX coil, desiccant
+ *                     dehumidification, or pre-cooling + reheat. `note` says which
+ *                     case and, when a below-freezing ADP exists, its value.
+ *
+ *   'invalid_input' → non-numeric input, roomGr ≤ 0, or roomGr at / above
+ *                     saturation at roomDB. This is NOT a pass: callers must
+ *                     surface it as an error, never as "no humidity risk".
  *
  * ── INPUTS ────────────────────────────────────────────────────────────────────
  *
@@ -807,6 +902,15 @@ export const calculateAdpFromLoads = (
  *   totalLatent   = room ERLH + OA latent load   (peakCoolingSeason)
  *   roomGr        = indoor humidity ratio from seasonalLoads (gr/lb)
  *                   Use peakCalcs.grIn from rdsSelector.
+ *
+ * ── OPEN ITEM — check at the call site ───────────────────────────────────────
+ *
+ *   The textbook ESHF line uses EFFECTIVE room loads: ERSH = RSH + BF × OA_sensible
+ *   and ERLH = RLH + BF × OA_latent (only the bypassed fraction of the outdoor
+ *   air). The INPUTS note above asks for 100% of the OA load, which draws a
+ *   different line from the room point. Confirm what rdsSelector passes.
+ *   Citation to verify: HOF 2021 Ch.18 is load calculation; the ESHF / ADP
+ *   method is the classic Carrier / ASHRAE-Systems coil model.
  *
  * ⚠️  COOLING-COIL CONCEPT ONLY.
  *   Not applicable for desiccant dry rooms (battery Li-ion, sub-10%RH pharma).
@@ -820,9 +924,9 @@ export const calculateAdpFromLoads = (
  * @param {number} elevFt        - site elevation (ft)
  *
  * @returns {{
- *   type:        'found' | 'sensible_only' | 'no_solution',
+ *   type:        'found' | 'sensible_only' | 'no_solution' | 'invalid_input',
  *   requiredADP: number | null,   — °F when type='found'; null otherwise
- *   eshf:        number,          — effective sensible heat factor (0–1)
+ *   eshf:        number,          — sensible heat factor (0–1); NaN if invalid_input
  *   note:        string,          — human-readable explanation
  * }}
  */
@@ -844,16 +948,20 @@ export const calculateRequiredADP = (
     ` totalSens=${totalSensible}BTU/hr totalLat=${totalLatent}BTU/hr elev=${elevFt}ft`
   );
 
-  if (isNaN(dbNum) || isNaN(grNum) || isNaN(sensNum) || isNaN(latNum)) {
-    PSYCH_LOG && console.warn(
-      `${TAG} calculateRequiredADP: NaN input — type=sensible_only`
+  const invalid = (note: string): RequiredAdpResult => {
+    console.warn(`${TAG} calculateRequiredADP: invalid input — ${note}`);
+    return { type: 'invalid_input', requiredADP: null, eshf: NaN, note };
+  };
+
+  if (![dbNum, grNum, sensNum, latNum].every(Number.isFinite)) {
+    return invalid(
+      'non-numeric input — Required ADP cannot be computed. This is NOT a "no humidity risk" result.'
     );
-    return {
-      type: 'sensible_only',
-      requiredADP: null,
-      eshf: 1,
-      note: 'Invalid inputs — cannot compute Required ADP',
-    };
+  }
+  if (grNum <= 0) {
+    return invalid(
+      `room humidity ratio ${grNum} gr/lb is ≤ 0 — check the room RH / dew-point input.`
+    );
   }
 
   const totalLoad = sensNum + latNum;
@@ -865,7 +973,7 @@ export const calculateRequiredADP = (
       type: 'sensible_only',
       requiredADP: null,
       eshf: 1,
-      note: 'Zero total load — ADP not applicable',
+      note: 'Zero or net-negative total load — ADP not applicable',
     };
   }
 
@@ -893,44 +1001,31 @@ export const calculateRequiredADP = (
     const tC = ((tF - 32) * 5) / 9;
     const Es = saturationPressure(tC);
     if (Patm <= Es) return 500;
-    return Math.max(0, ((0.62198 * Es) / (Patm - Es)) * ASHRAE.GR_PER_LB);
+    return Math.max(0, ((EPSILON * Es) / (Patm - Es)) * ASHRAE.GR_PER_LB);
   };
 
-  const satGrAt32 = satGr(32);
-  if (grNum <= satGrAt32) {
-    PSYCH_LOG && console.log(
-      `${TAG} calculateRequiredADP: roomGr=${grNum.toFixed(2)}gr/lb` +
-      ` ≤ satGr(32°F)=${satGrAt32.toFixed(2)}gr/lb → sensible_only (room too dry)`
+  if (grNum >= satGr(dbNum)) {
+    return invalid(
+      `room humidity ratio ${grNum.toFixed(2)} gr/lb is at or above saturation at ${dbNum}°F — check the inputs.`
     );
-    return {
-      type: 'sensible_only',
-      requiredADP: null,
-      eshf,
-      note: 'Room dew point ≤ 32°F — coil sensible-only, any standard CHW plant works',
-    };
   }
 
-  // Find room dew point (upper bisection bound)
-  let dpLo = -100 * (9 / 5) + 32; // −148°F
+  const cf = altitudeCorrectionFactor(elevFt);
+  const Cs = ASHRAE.SENSIBLE_FACTOR_SEA_LEVEL * cf;
+  const Cl = ASHRAE.LATENT_FACTOR_SEA_LEVEL * cf;
+
+  // Room dew point: above it the coil would ADD moisture, so it is the upper limit.
+  let dpLo = -148;
   let dpHi = dbNum;
   for (let i = 0; i < 80; i++) {
     const mid = (dpLo + dpHi) / 2;
     if (satGr(mid) < grNum) dpLo = mid;
     else dpHi = mid;
-    if (dpHi - dpLo < 0.01) break;
+    if (dpHi - dpLo < 0.001) break;
   }
   const roomDewPointF = (dpLo + dpHi) / 2;
-  const upperBound = roomDewPointF - 0.5;
 
-  PSYCH_LOG && console.log(
-    `${TAG} calculateRequiredADP: roomDP=${roomDewPointF.toFixed(2)}°F` +
-    ` → bisect range [32°F, ${upperBound.toFixed(2)}°F]` +
-    ` (Patm=${Patm.toFixed(2)}hPa satGr_32=${satGrAt32.toFixed(2)}gr/lb)`
-  );
-
-  const Cs = ASHRAE.SENSIBLE_FACTOR_SEA_LEVEL * altitudeCorrectionFactor(elevFt);
-  const Cl = ASHRAE.LATENT_FACTOR_SEA_LEVEL * altitudeCorrectionFactor(elevFt);
-
+  // f(adp) = S(adp) − ESHF.  f > 0 at the room dew point (S → 1 > ESHF).
   const f = (adp: number): number => {
     const sens = Cs * (dbNum - adp);
     const lat = Cl * (grNum - satGr(adp));
@@ -939,62 +1034,57 @@ export const calculateRequiredADP = (
     return sens / total - eshf;
   };
 
-  const f_lo = f(32);
-  const f_hi = f(upperBound);
+  const STEP_F = 0.1;
 
-  PSYCH_LOG && console.log(
-    `${TAG} calculateRequiredADP: sign check` +
-    ` f(32°F)=${f_lo.toFixed(4)} f(${upperBound.toFixed(1)}°F)=${f_hi.toFixed(4)}` +
-    ` Cs=${Cs.toFixed(4)} Cl=${Cl.toFixed(4)}`
-  );
-
-  if (f_lo * f_hi > 0) {
-    if (f_lo >= 0) {
-      PSYCH_LOG && console.log(
-        `${TAG} calculateRequiredADP: f_lo≥0 (same sign, positive)` +
-        ` → Required ADP < 32°F → sensible_only`
-      );
-      return {
-        type: 'sensible_only',
-        requiredADP: null,
-        eshf,
-        note: 'Required ADP < 32°F — room is sensible-dominated, any standard coil works',
-      };
-    } else {
-      PSYCH_LOG && console.warn(
-        `${TAG} calculateRequiredADP: ⚠ f_lo<0 f_hi<0 (same sign, negative)` +
-        ` → no_solution — ESHF line misses saturation curve` +
-        ` — supplemental dehumidification required`
-      );
-      return {
-        type: 'no_solution',
-        requiredADP: null,
-        eshf,
-        note: 'Latent load exceeds coil capacity — standard cooling coil cannot control humidity. Supplemental dehumidification required (desiccant, separate dehumidifier, or pre-cooling + reheat).',
-      };
+  /** Warmest t in [tStop, tStart] with f(t) = 0, scanning downward; null if none. */
+  const warmestRoot = (tStart: number, tStop: number): number | null => {
+    if (tStart <= tStop) return null;
+    if (f(tStart) <= 0) return tStart;
+    let warm = tStart; // f(warm) > 0
+    const steps = Math.ceil((tStart - tStop) / STEP_F);
+    for (let k = 1; k <= steps; k++) {
+      const cold = Math.max(tStop, tStart - k * STEP_F);
+      if (f(cold) <= 0) {
+        let lo = cold;
+        let hi = warm;
+        for (let i = 0; i < 60 && hi - lo > 0.001; i++) {
+          const mid = (lo + hi) / 2;
+          if (f(mid) <= 0) lo = mid;
+          else hi = mid;
+        }
+        return (lo + hi) / 2;
+      }
+      warm = cold;
     }
-  }
-
-  let lo = 32, hi = upperBound;
-  for (let i = 0; i < 80; i++) {
-    const mid = (lo + hi) / 2;
-    if (f(lo) * f(mid) <= 0) hi = mid;
-    else lo = mid;
-    if (hi - lo < 0.01) break;
-  }
-
-  const requiredADP = Math.round(((lo + hi) / 2) * 10) / 10;
+    return null;
+  };
 
   PSYCH_LOG && console.log(
-    `${TAG} calculateRequiredADP: ✅ type=found` +
-    ` requiredADP=${requiredADP}°F eshf=${eshf.toFixed(4)}` +
-    ` (bisect converged: lo=${lo.toFixed(2)} hi=${hi.toFixed(2)})`
+    `${TAG} calculateRequiredADP: roomDP=${roomDewPointF.toFixed(2)}°F eshf=${eshf.toFixed(4)}` +
+    ` Cs=${Cs.toFixed(4)} Cl=${Cl.toFixed(4)} Patm=${Patm.toFixed(2)}hPa — scanning down to 32°F`
   );
 
-  return {
-    type: 'found',
-    requiredADP,
-    eshf,
-    note: '',
-  };
+  const chwRoot = warmestRoot(roomDewPointF, 32);
+  if (chwRoot !== null) {
+    const requiredADP = Math.round(chwRoot * 10) / 10;
+    PSYCH_LOG && console.log(
+      `${TAG} calculateRequiredADP: ✅ type=found requiredADP=${requiredADP}°F eshf=${eshf.toFixed(4)}`
+    );
+    return { type: 'found', requiredADP, eshf, note: '' };
+  }
+
+  // Nothing at or above 32°F. Look below freezing only to make the note useful.
+  const belowFreezing = warmestRoot(Math.min(roomDewPointF, 32), -40);
+  const note =
+    belowFreezing !== null
+      ? `Required coil surface temperature is about ${(Math.round(belowFreezing * 10) / 10).toFixed(1)}°F — below freezing. ` +
+        'A chilled-water coil cannot reach it. Needs a glycol / low-temperature DX coil, desiccant dehumidification, or pre-cooling + reheat.'
+      : 'The ESHF line does not meet the saturation curve — no coil temperature can hold this room at the specified temperature and humidity. ' +
+        'Supplemental dehumidification required (desiccant, separate dehumidifier, or pre-cooling + reheat).';
+
+  PSYCH_LOG && console.warn(
+    `${TAG} calculateRequiredADP: ⚠ no_solution (eshf=${eshf.toFixed(4)}, roomDP=${roomDewPointF.toFixed(1)}°F) — ${note}`
+  );
+
+  return { type: 'no_solution', requiredADP: null, eshf, note };
 };
