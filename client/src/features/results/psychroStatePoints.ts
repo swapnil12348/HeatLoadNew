@@ -5,6 +5,30 @@
  * Reference: ASHRAE Handbook — Fundamentals (2021), Chapter 1 (Psychrometrics)
  *            ASHRAE Handbook — Fundamentals (2021), Chapter 18 (Load Calc)
  *
+ * ── CHANGELOG v2.2 ────────────────────────────────────────────────────────────
+ *
+ *   FIX PSP-04 [HIGH] coil SHR used the RETURN-AIR state as the coil entering state.
+ *     The coil process runs mixed air (MA) → supply air (SA); with any outdoor air
+ *     the two differ. The reported SHR barely moved with outdoor air while the real
+ *     coil SHR collapsed (monsoon OA 92°F/75%, room 70°F/50%, ADP 44°F, BF 0.06):
+ *
+ *        OA fraction     reported coil_shr     coil SHR, MA → SA
+ *            0%               0.774                 0.774
+ *           10%               0.784                 0.653
+ *           30%               0.805                 0.523
+ *          100% (DOAS)        0.896                 0.376
+ *
+ *     The SA blend in this file already used MA as the entering state; the SHR now
+ *     does too. Output is unchanged for 0% outdoor air.
+ *   FIX PSP-05 The file did not pass `tsc --strict`: `fields` was Record<string, string>
+ *     but coil_shr / coil_contactFactor are numbers (P1-PSP-01).
+ *
+ *   NOT CHANGED (review): season defaults fire silently when the climate field is
+ *     missing (winter 45°F/30% is far too warm for a cold site); mixing is by CFM
+ *     fraction, not by mass; winter SA = RA ignores the heating supply ΔT
+ *     (DT_SUPPLY_HEATING = 20°F in ashrae.ts); the local ClimateState type shadows
+ *     the one in utils/types.ts.
+ *
  * ── CHANGELOG v2.1 ────────────────────────────────────────────────────────────
  *
  *   MED-PSP-01 FIX — contactFactor = 1.0 in winter (was: 1 − bf).
@@ -239,11 +263,14 @@ export const calculatePsychroStatePoints = (
     const saGr = clGr * (1 - bf) + maGr * bf;
     sa = computeStatePoint(saDB, saGr, elevation);
 
-    // Coil SHR — moist-air Cp = 0.240 + 0.444×W captures ~1.8% correction
-    // over dry-air Cp = 0.240 alone at typical HVAC conditions.
-    const cpMoist = 0.240 + 0.444 * (raGr / 7000);
-    const enthDiff = ra.enth_num - sa.enth_num;
-    const sensDiff = cpMoist * (dbInF - saDB);
+    // Coil SHR — the COIL process runs from the coil ENTERING state (mixed air) to the
+    // leaving state (SA). v2.2: was RA → SA, which is the room line and equals the
+    // coil line only with 0% outdoor air (100% OA: reported 0.90, true coil SHR 0.38).
+    // Moist-air Cp = 0.240 + 0.444×W at the entering humidity makes the split exact:
+    //   Δh = (0.240 + 0.444·W_ma)·(t_ma − t_sa) + (W_ma − W_sa)·(1061 + 0.444·t_sa)
+    const cpMoist = 0.240 + 0.444 * (maGr / 7000);
+    const enthDiff = ma.enth_num - sa.enth_num;
+    const sensDiff = cpMoist * (maDB - saDB);
     shr = enthDiff > 0 ? Math.min(1, Math.max(0, sensDiff / enthDiff)) : 1.0;
 
     contactFactor = 1 - bf;
@@ -285,7 +312,7 @@ export const calculateAllSeasonStatePoints = (
   coilDesignSeason: Season = 'summer'
 ): AllSeasonsStateResult => {
   const SEASONS: Season[] = ['summer', 'monsoon', 'winter'];
-  const fields: Record<string, string> = {};
+  const fields: Record<string, string | number> = {};
 
   SEASONS.forEach((season) => {
     const pts = calculatePsychroStatePoints(
@@ -330,9 +357,9 @@ export const calculateAllSeasonStatePoints = (
     fields[`sa_enth_${season}`] = pts.sa.enth;
 
     if (season === coilDesignSeason) {
-  fields['coil_shr']          = parseFloat(pts.sensibleHeatRatio);  // number — P1-PSP-01
-  fields['coil_contactFactor'] = parseFloat(pts.contactFactor);      // number — P1-PSP-01
-}
+      fields['coil_shr']           = parseFloat(pts.sensibleHeatRatio);  // number — P1-PSP-01
+      fields['coil_contactFactor'] = parseFloat(pts.contactFactor);      // number — P1-PSP-01
+    }
   });
 
   return fields;

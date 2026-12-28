@@ -27,6 +27,7 @@ import {
   calculateWetBulb,
   calculateSpecificVolume,
   calculateAdpFromLoads,
+  calculateAdpFromLoadsDetailed,
   calculateRequiredADP,
 } from './psychro';
 
@@ -215,6 +216,73 @@ describe('calculateAdpFromLoads', () => {
     expect(calculateAdpFromLoads(75, 0, 3000, 0.1)).toBe(ASHRAE.DEFAULT_ADP);
     expect(calculateAdpFromLoads(75, 60000, 0, 0.1)).toBe(ASHRAE.DEFAULT_ADP);
     expect(calculateAdpFromLoads(75, NaN, 3000, 0.1)).toBe(ASHRAE.DEFAULT_ADP);
+  });
+});
+
+describe('calculateAdpFromLoadsDetailed (v2.5)', () => {
+  it('returns exactly the value calculateAdpFromLoads returns, over a grid incl. invalid and clamped cases', () => {
+    for (const db of [70, 75]) {
+      for (const ersh of [-1, 0, 100, 20000, 60000, 200000, NaN]) {
+        for (const cfm of [0, 500, 3000]) {
+          for (const bf of [0, 0.1, 0.5, NaN]) {
+            for (const elev of [0, 5280]) {
+              expect(calculateAdpFromLoadsDetailed(db, ersh, cfm, bf, elev).adp).toBe(
+                calculateAdpFromLoads(db, ersh, cfm, bf, elev)
+              );
+            }
+          }
+        }
+      }
+    }
+  });
+
+  it("'ok': calculated, unclamped, no note", () => {
+    const r = calculateAdpFromLoadsDetailed(75, 60000, 3000, 0.1);
+    expect(r.status).toBe('ok');
+    expect(r.adp).toBe(54.4);
+    expect(r.rawADP).toBeCloseTo(54.424, 2);
+    expect(r.note).toBe('');
+  });
+
+  it("'clamped_low': the load needs a colder coil than chilled water can give", () => {
+    const r = calculateAdpFromLoadsDetailed(75, 200000, 3000, 0.1);
+    expect(r.status).toBe('clamped_low');
+    expect(r.adp).toBe(35);
+    expect(r.rawADP).toBeCloseTo(6.41, 1);
+    expect(r.note).toMatch(/below the 35°F minimum coil temperature/);
+  });
+
+  it("'clamped_high': near-zero load", () => {
+    const r = calculateAdpFromLoadsDetailed(75, 100, 3000, 0.1);
+    expect(r.status).toBe('clamped_high');
+    expect(r.adp).toBe(73);
+    expect(r.rawADP).toBeCloseTo(74.97, 1);
+  });
+
+  it("'default_invalid_input' and 'default_no_load' say the default is NOT derived from the loads", () => {
+    const bad = calculateAdpFromLoadsDetailed(75, NaN, 3000, 0.1);
+    expect(bad.status).toBe('default_invalid_input');
+    expect(bad.adp).toBe(ASHRAE.DEFAULT_ADP);
+    expect(bad.rawADP).toBeNull();
+    expect(bad.note).toMatch(/NOT derived from this room's loads/);
+
+    for (const [ersh, cfm] of [[0, 3000], [60000, 0], [-5, 3000]] as Array<[number, number]>) {
+      const r = calculateAdpFromLoadsDetailed(75, ersh, cfm, 0.1);
+      expect(r.status).toBe('default_no_load');
+      expect(r.adp).toBe(ASHRAE.DEFAULT_ADP);
+    }
+  });
+
+  it('is EXACT for effective sensible heat (Carrier dehumidified-air relation); plain room heat reads 0.4°F warm', () => {
+    // room 75°F, OA 95°F, 600 of 3000 CFM outdoor air, BF 0.10, true ADP 50°F (derivation in the v2.5 changelog)
+    const cs = ASHRAE.SENSIBLE_FACTOR_SEA_LEVEL;
+    const cfm = 3000, oaCfm = 600, bf = 0.1, adp = 50;
+    const tMixed = 75 + (oaCfm / cfm) * (95 - 75); // 79°F entering the coil
+    const tLeave = adp + bf * (tMixed - adp); // 52.9°F leaving the coil
+    const rsh = cs * cfm * (75 - tLeave); // room sensible heat that air removes
+    const ersh = rsh + bf * (cs * oaCfm * (95 - 75)); // + BF × OA sensible = effective room sensible heat
+    expect(calculateAdpFromLoads(75, ersh, cfm, bf)).toBe(50);
+    expect(calculateAdpFromLoads(75, rsh, cfm, bf)).toBeCloseTo(50.4, 1);
   });
 });
 

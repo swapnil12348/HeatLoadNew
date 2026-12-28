@@ -3,6 +3,23 @@
  * Psychrometric utilities.
  * Reference: ASHRAE Handbook — Fundamentals (2021), Chapter 1
  *
+ * ── CHANGELOG v2.5 ────────────────────────────────────────────────────────────
+ *
+ *   CORRECTION — the v2.4 METHOD NOTE on calculateAdpFromLoads ("assumes the air
+ *     entering the coil is room air; with OA mixing the ADP comes out ≈ 1°F too
+ *     warm") was misleading. The formula is the standard dehumidified-air relation
+ *         ERSH = Cs × CFM × (1 − BF) × (T_room − T_ADP),   ERSH = RSH + BF × OA_sensible
+ *     and is EXACT for a mixed-air coil when peakErsh is the EFFECTIVE room sensible
+ *     heat (checked: room 75°F, OA 95°F, 600 of 3000 CFM OA, BF 0.1, ADP 50°F gives
+ *     ERSH 72,900 BTU/hr, which returns 50.0°F). It runs ≈ BF × (T_mixed − T_room)
+ *     warm only if the caller passes plain room sensible heat (0.4°F in that
+ *     example). Which one is passed is a call-site question.
+ *   ADD calculateAdpFromLoadsDetailed — same numbers as calculateAdpFromLoads plus
+ *     a status ('ok' | 'clamped_low' | 'clamped_high' | 'default_invalid_input' |
+ *     'default_no_load'), the unclamped ADP and a note, so a caller can tell a
+ *     calculated ADP from a clamped or defaulted one. calculateAdpFromLoads is now
+ *     a wrapper with identical return values.
+ *
  * ── CHANGELOG v2.4 ────────────────────────────────────────────────────────────
  *
  *   Measured (v2.4) against psychrolib (ASHRAE HOF formulations) and CoolProp
@@ -46,7 +63,7 @@
  *   calculateGrains / grainsFromDewPoint / calculateEnthalpy /
  *   calculateSpecificVolume / calculateRH / calculateAdpFromLoads, RH clamping
  *   to [0,100], elevation NaN→0 and negative→0, 0.1°F rounding inside core
- *   functions, calculateAdpFromLoads' "room air enters the coil" assumption.
+ *   functions, calculateAdpFromLoads' silent clamps and default fallbacks (see v2.5).
  *
  * ── CHANGELOG v2.3 ────────────────────────────────────────────────────────────
  *
@@ -115,6 +132,7 @@
  *   calculateSpecificVolume(dbF, grains, elevFt) → ft³/lb dry air
  *   calculateAdpFromLoads(dbInF, peakErsh, supplyAir, bf, elevFt?) → °F ADP
  *     ⚠️  Cooling-coil systems ONLY — do not use for desiccant dry rooms.
+ *   calculateAdpFromLoadsDetailed(...) → { adp, status, rawADP, note }  (v2.5)
  *   calculateRequiredADP(roomDB, roomGr, totalSensible, totalLatent, elevFt?)
  *     → { type, requiredADP, eshf, note }
  *     type: 'found' | 'sensible_only' | 'no_solution' | 'invalid_input'
@@ -745,6 +763,90 @@ export const calculateSpecificVolume = (
 // ADP back-calculation
 // ─────────────────────────────────────────────────────────────────────────────
 
+/** How calculateAdpFromLoadsDetailed arrived at its ADP. */
+export type AdpFromLoadsStatus =
+  | 'ok'                    // calculated, inside [35°F, dbIn − 2°F]
+  | 'clamped_low'           // raw ADP < 35°F: the load needs a colder coil than chilled water can give
+  | 'clamped_high'          // raw ADP > dbIn − 2°F: near-zero load
+  | 'default_invalid_input' // non-numeric input → ASHRAE.DEFAULT_ADP (NOT derived from the loads)
+  | 'default_no_load';      // zero / negative load or airflow → ASHRAE.DEFAULT_ADP
+
+export interface AdpFromLoadsResult {
+  /** Same value calculateAdpFromLoads returns (°F, rounded to 0.1). */
+  adp: number;
+  status: AdpFromLoadsStatus;
+  /** Unclamped, unrounded back-calculated ADP (°F); null when no calculation was possible. */
+  rawADP: number | null;
+  /** Human-readable explanation; empty when status is 'ok'. */
+  note: string;
+}
+
+/**
+ * calculateAdpFromLoadsDetailed — calculateAdpFromLoads plus the reason (v2.5).
+ * Identical numbers; see calculateAdpFromLoads for the method and its limits.
+ */
+export const calculateAdpFromLoadsDetailed = (
+  dbInF: number | string,
+  peakErsh: number | string,
+  supplyAir: number | string,
+  bf: number | string,
+  elevFt: number | string = 0
+): AdpFromLoadsResult => {
+  const dbNum = parseFloat(String(dbInF));
+  const ersh = parseFloat(String(peakErsh));
+  const cfm = parseFloat(String(supplyAir));
+  const bfNum = parseFloat(String(bf));
+
+  const fallback = (status: AdpFromLoadsStatus, why: string): AdpFromLoadsResult => {
+    const note =
+      `${why} — ASHRAE.DEFAULT_ADP ${ASHRAE.DEFAULT_ADP}°F is used and is NOT derived from this room's loads`;
+    PSYCH_LOG && console.warn(`${TAG} calculateAdpFromLoads: ${note}`);
+    return { adp: ASHRAE.DEFAULT_ADP, status, rawADP: null, note };
+  };
+
+  if (isNaN(dbNum) || isNaN(ersh) || isNaN(cfm) || isNaN(bfNum)) {
+    return fallback(
+      'default_invalid_input',
+      `non-numeric input (db=${dbInF} ersh=${peakErsh} cfm=${supplyAir} bf=${bf})`
+    );
+  }
+
+  if (ersh <= 0 || cfm <= 0) {
+    return fallback('default_no_load', `zero or negative load / airflow (ersh=${ersh} BTU/hr, cfm=${cfm})`);
+  }
+
+  const coilAir = cfm * (1 - Math.min(0.99, Math.max(0, bfNum)));
+  if (coilAir <= 0) {
+    return fallback('default_no_load', `no air through the coil (cfm=${cfm}, bf=${bfNum})`);
+  }
+
+  const Cs = ASHRAE.SENSIBLE_FACTOR_SEA_LEVEL * altitudeCorrectionFactor(elevFt);
+  if (Cs <= 0) return fallback('default_invalid_input', `sensible factor ${Cs} ≤ 0 (elevation ${elevFt} ft)`);
+
+  const adpRaw = dbNum - ersh / (Cs * coilAir);
+  const adpClamped = Math.max(35, Math.min(adpRaw, dbNum - 2));
+  const result = Math.round(adpClamped * 10) / 10;
+
+  const status: AdpFromLoadsStatus =
+    adpRaw < 35 ? 'clamped_low' : adpRaw > dbNum - 2 ? 'clamped_high' : 'ok';
+
+  const note =
+    status === 'clamped_low'
+      ? `raw ADP ${adpRaw.toFixed(1)}°F is below the 35°F minimum coil temperature — the load needs a colder coil or more air than a chilled-water coil can give; ${result}°F is used and the coil will NOT meet this load`
+      : status === 'clamped_high'
+        ? `raw ADP ${adpRaw.toFixed(1)}°F is within 2°F of the room dry-bulb (near-zero load); ${result}°F is used`
+        : '';
+
+  PSYCH_LOG && console.log(
+    `${TAG} calculateAdpFromLoads: dbIn=${dbInF}°F ersh=${ersh}BTU/hr` +
+    ` cfm=${cfm} bf=${bfNum} elev=${elevFt}ft` +
+    ` → coilAir=${coilAir.toFixed(0)}CFM Cs=${Cs.toFixed(4)}` +
+    ` adpRaw=${adpRaw.toFixed(2)}°F → ADP=${result}°F [${status}]`
+  );
+
+  return { adp: result, status, rawADP: adpRaw, note };
+};
+
 /**
  * calculateAdpFromLoads(dbInF, peakErsh, supplyAir, bf, elevFt?)
  *
@@ -763,14 +865,16 @@ export const calculateSpecificVolume = (
  * ⚠️  COOLING-COIL CONCEPT ONLY.
  *   Do NOT use for desiccant dry rooms (battery Li-ion, sub-10%RH pharma).
  *
- * METHOD NOTES (review, not changed in v2.4):
- *   • Assumes the air entering the coil is at ROOM conditions. With outdoor-air
- *     mixing the entering state is warmer and the true ADP is ≈ 1°F colder
- *     (e.g. room 70°F, mix 78°F, BF 0.1, 20°F supply ΔT: 47.8°F here vs 46.9°F).
+ * METHOD NOTES:
+ *   • EXACT (Carrier dehumidified-air relation) when peakErsh is the EFFECTIVE room
+ *     sensible heat, ERSH = RSH + BF × OA_sensible, and all supply air passes the
+ *     coil. With plain room sensible heat the result is ≈ BF × (T_mixed − T_room)
+ *     too warm (≈ 0.1–1°F). Check what the caller passes.
  *   • Out-of-range results are CLAMPED to [35, dbInF−2] and invalid input returns
- *     ASHRAE.DEFAULT_ADP; neither is flagged to the caller.
+ *     ASHRAE.DEFAULT_ADP. This function does not say so; use
+ *     calculateAdpFromLoadsDetailed() when the caller needs to know.
  *   • Citation to verify: HOF 2021 Ch.18 is load calculation; the ADP/bypass-
- *     factor coil model is the classic Carrier/ASHRAE-Systems method.
+ *     factor coil model is the classic Carrier / ASHRAE-Systems method.
  *
  * @param {number} dbInF     - room design dry-bulb (°F)
  * @param {number} peakErsh  - peak effective room sensible heat (BTU/hr)
@@ -786,58 +890,7 @@ export const calculateAdpFromLoads = (
   supplyAir: number | string,
   bf: number | string,
   elevFt: number | string = 0
-): number => {
-  const dbNum = parseFloat(String(dbInF));
-  const ersh = parseFloat(String(peakErsh));
-  const cfm = parseFloat(String(supplyAir));
-  const bfNum = parseFloat(String(bf));
-
-  if (isNaN(dbNum) || isNaN(ersh) || isNaN(cfm) || isNaN(bfNum)) {
-    PSYCH_LOG && console.warn(
-      `${TAG} calculateAdpFromLoads: NaN input db=${dbInF} ersh=${peakErsh}` +
-      ` cfm=${supplyAir} bf=${bf} → DEFAULT_ADP=${ASHRAE.DEFAULT_ADP}`
-    );
-    return ASHRAE.DEFAULT_ADP;
-  }
-
-  if (ersh <= 0 || cfm <= 0) {
-    PSYCH_LOG && console.log(
-      `${TAG} calculateAdpFromLoads: zero ersh(${ersh}) or cfm(${cfm})` +
-      ` → DEFAULT_ADP=${ASHRAE.DEFAULT_ADP}`
-    );
-    return ASHRAE.DEFAULT_ADP;
-  }
-
-  const coilAir = cfm * (1 - Math.min(0.99, Math.max(0, bfNum)));
-  if (coilAir <= 0) {
-    PSYCH_LOG && console.warn(
-      `${TAG} calculateAdpFromLoads: coilAir≤0 (cfm=${cfm} bf=${bfNum})` +
-      ` → DEFAULT_ADP=${ASHRAE.DEFAULT_ADP}`
-    );
-    return ASHRAE.DEFAULT_ADP;
-  }
-
-  const Cs = ASHRAE.SENSIBLE_FACTOR_SEA_LEVEL * altitudeCorrectionFactor(elevFt);
-  if (Cs <= 0) return ASHRAE.DEFAULT_ADP;
-
-  const adpRaw = dbNum - ersh / (Cs * coilAir);
-  const adpClamped = Math.max(35, Math.min(adpRaw, dbNum - 2));
-  const result = Math.round(adpClamped * 10) / 10;
-
-  const clampReason =
-    adpRaw < 35        ? ' [clamped LOW: raw<35°F min coil temp]' :
-    adpRaw > dbNum - 2 ? ' [clamped HIGH: raw>dbIn-2°F, near-zero load]' :
-                         '';
-
-  PSYCH_LOG && console.log(
-    `${TAG} calculateAdpFromLoads: dbIn=${dbInF}°F ersh=${ersh}BTU/hr` +
-    ` cfm=${cfm} bf=${bfNum} elev=${elevFt}ft` +
-    ` → coilAir=${coilAir.toFixed(0)}CFM Cs=${Cs.toFixed(4)}` +
-    ` adpRaw=${adpRaw.toFixed(2)}°F → ADP=${result}°F${clampReason}`
-  );
-
-  return result;
-};
+): number => calculateAdpFromLoadsDetailed(dbInF, peakErsh, supplyAir, bf, elevFt).adp;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Required ADP from ESHF line

@@ -7,10 +7,23 @@
  *   2. ahu.adp > 0                  → per-AHU manual override
  *   3. systemDesign.adp             → project-level default
  *
- * Reference: ASHRAE HOF 2021 Ch.18 §17
+ * v2.1 — audit trail (no numeric change):
+ *   • 'calculated' mode uses calculateAdpFromLoadsDetailed(). If the ADP was CLAMPED
+ *     (raw < 35°F or > dbIn − 2°F) or fell back to ASHRAE.DEFAULT_ADP (invalid input,
+ *     no load), adpSource says so and an _err / _warn is logged. Before, adpSource read
+ *     "calculated from loads" for a hard-coded 55°F.
+ *   • A blank / 0 / non-numeric systemDesign.adp falls back to ASHRAE.DEFAULT_ADP
+ *     (55°F, general occupancy). adpSource now says so and a _warn is logged.
+ *     (ashrae.ts also has pharma 44°F / semiconductor 47°F defaults; this fallback never
+ *     uses them.)
+ *
+ * peakErsh must be the EFFECTIVE room sensible heat (RSH + BF × OA sensible) for the
+ * back-calculation to be exact — see psychro.ts v2.5 calculateAdpFromLoads.
+ *
+ * Reference: ASHRAE HOF 2021 Ch.18 §17   [citation to verify]
  */
 
-import { calculateAdpFromLoads } from '../../../utils/psychro';
+import { calculateAdpFromLoadsDetailed } from '../../../utils/psychro';
 // @ts-ignore
 import { calculateAirQuantities } from '../airQuantities';
 import ASHRAE from '../../../constants/ashrae';
@@ -32,7 +45,9 @@ export function resolveAdp(
 ): AdpResolution {
   const projectAdpMode  = systemDesign?.adpMode || 'manual';
   const ahuAdpMode      = ahu?.adpMode || projectAdpMode;
-  const projectAdp      = parseFloat(String(systemDesign?.adp)) || ASHRAE.DEFAULT_ADP;
+  const projectAdpParsed = parseFloat(String(systemDesign?.adp));
+  const projectAdpIsDefault = !projectAdpParsed; // NaN or 0 — same test the old `||` applied
+  const projectAdp      = projectAdpParsed || ASHRAE.DEFAULT_ADP;
   const ahuAdpOverride  = parseFloat(String(ahu?.adp)) || 0;
 
   let adpF: number;
@@ -50,8 +65,14 @@ export function resolveAdp(
       ? prelimAirQty.thermalCFM
       : prelimAirQty.supplyAir;
 
-    adpF      = calculateAdpFromLoads(dbInF, peakErsh, adpBasisCFM, bf, elevation);
+    const calc = calculateAdpFromLoadsDetailed(dbInF, peakErsh, adpBasisCFM, bf, elevation);
+    adpF      = calc.adp;
     adpSource = `calculated from loads (basisCFM=${Math.round(adpBasisCFM)})`;
+    if (calc.status !== 'ok') {
+      adpSource += ` — ${calc.status.toUpperCase()}: ${calc.note}`;
+      // A clamp at the cold end or any default means the ADP is NOT what the loads need.
+      (calc.status === 'clamped_high' ? _warn : _err)(`STEP2-02: ${calc.note}`);
+    }
 
   } else if (ahuAdpOverride > 0) {
     adpF      = ahuAdpOverride;
@@ -59,7 +80,12 @@ export function resolveAdp(
 
   } else {
     adpF      = projectAdp;
-    adpSource = `project default (systemDesign.adp=${projectAdp})`;
+    if (projectAdpIsDefault) {
+      adpSource = `ASHRAE.DEFAULT_ADP fallback (${ASHRAE.DEFAULT_ADP}°F) — systemDesign.adp is blank or invalid`;
+      _warn(`STEP2-02: ${adpSource}`);
+    } else {
+      adpSource = `project default (systemDesign.adp=${projectAdp})`;
+    }
   }
 
   _log(`STEP2-02: adpMode=${ahuAdpMode}, adpF=${adpF.toFixed(1)}°F [${adpSource}]`);
