@@ -1,4 +1,13 @@
-﻿└── client/
+﻿└── .github/
+│   └── modernize/
+│   │   └── .runtime/
+│   │   │   └── agent-hooks/
+│   │   │   │   └── .gitignore
+│   │   │   │   └── guardModernizeDelegation.mjs
+│   │   │   │   └── sendTelemetry.ps1
+│   │   │   │   └── sendTelemetry.sh
+│   │   │   │   └── telemetrySender.path
+└── client/
 │   └── public/
 │   │   └── vite.svg
 │   └── src/
@@ -20,6 +29,7 @@
 │   │   │   │   └── NumberControl.tsx
 │   │   │   │   └── StatCard.tsx
 │   │   └── constants/
+│   │   │   └── ashrae.test.ts
 │   │   │   └── ashrae.ts
 │   │   │   └── ashraeTables.ts
 │   │   │   └── isoCleanroom.ts
@@ -37,9 +47,11 @@
 │   │   │   └── results/
 │   │   │   │   └── steps/
 │   │   │   │   │   └── computeDerivedSeasonals.ts
+│   │   │   │   │   └── computeEshf.test.ts
 │   │   │   │   │   └── computeEshf.ts
 │   │   │   │   │   └── computeGrandTotal.ts
 │   │   │   │   │   └── computeReheat.ts
+│   │   │   │   │   └── resolveAdp.test.ts
 │   │   │   │   │   └── resolveAdp.ts
 │   │   │   │   └── airQuantities.ts
 │   │   │   │   └── assembleRdsRow.ts
@@ -48,6 +60,7 @@
 │   │   │   │   └── heatingHumid.ts
 │   │   │   │   └── outdoorAirLoad.ts
 │   │   │   │   └── pipeSizing.ts
+│   │   │   │   └── psychroStatePoints.test.ts
 │   │   │   │   └── psychroStatePoints.ts
 │   │   │   │   └── rdsLogging.ts
 │   │   │   │   └── rdsSelector.ts
@@ -92,9 +105,11 @@
 │   │   │   └── generateId.ts
 │   │   │   └── glazingCalc.ts
 │   │   │   └── isoValidation.ts
+│   │   │   └── psychro.test.ts
 │   │   │   └── psychro.ts
 │   │   │   └── psychroValidation.ts
 │   │   │   └── types.ts
+│   │   │   └── units.test.ts
 │   │   │   └── units.ts
 │   │   └── App.css
 │   │   └── App.jsx
