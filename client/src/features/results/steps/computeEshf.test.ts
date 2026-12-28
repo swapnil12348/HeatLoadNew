@@ -114,6 +114,6 @@ describe('KNOWN HAZARDS — `|| 0` and untyped inputs (review item C2, staged)',
   it('a misspelt outdoor-air property is silently treated as 0', () => {
     const typo = computeEshf({ grIn }, 80000, 20000, { oaSensble: 30000, oaLatent: 30000 }, 50, 75, 0);
     const omitted = computeEshf({ grIn }, 80000, 20000, { oaLatent: 30000 }, 50, 75, 0);
-    expect(typo.eshf).toBeCloseTo(omitted.eshf, 12);
+    expect(typo.eshf).toBeCloseTo(omitted.eshf as number, 12); // EshfResult.eshf is number | null
   });
 });

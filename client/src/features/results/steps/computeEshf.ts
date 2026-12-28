@@ -25,11 +25,19 @@
  * OPEN ITEMS (not changed here — need computeGrandTotal / outdoorAirLoad):
  *   • `|| 0` below turns a missing / NaN load into 0 BEFORE calculateRequiredADP can
  *     flag it, and peakCalcs / oaPeak are `any`, so a misspelt property is a silent 0.
- *   • The OA loads are added at 100%. The textbook ESHF line uses RSH + BF × OA
- *     (only the bypassed fraction). Room 75°F/50%, RSH 100k, RLH 25k, 1000 CFM OA, BF 0.1:
- *         humid OA 95°F/115 gr/lb : textbook ADP 50.1°F   vs  100% OA 41.7°F  (8°F too cold)
- *         hot-dry OA 100°F/30 gr/lb: textbook ADP 51.5°F   vs  100% OA 55.0°F  (3.5°F too warm)
- *     Confirm what peakErshForCap / peakErlhForCap and oaPeak contain.
+ *   • The OA loads are added at 100%. The textbook ESHF line uses RSH + BF × OA (only
+ *     the bypassed fraction). Room 75°F/50%, RSH 100k, RLH 25k, 1000 CFM OA, BF 0.1, with
+ *     the OA loads exactly as outdoorAirLoad.ts returns them (oaLatent is floored at 0):
+ *         humid OA 95°F/45%RH (112 gr/lb)   : textbook ADP 50.2°F  vs  as coded 43.0°F (7°F too cold)
+ *         hot-dry OA 100°F/10%RH (28 gr/lb) : textbook ADP 51.5°F  vs  as coded 51.9°F (0.4°F)
+ *     So the error is conservative and large in humid climates, small in dry ones.
+ *     computeGrandTotal adds the FULL OA total on top of ERSH + ERLH, which suggests those
+ *     are plain room loads; seasonalLoads.ts will settle it.
+ *   • The ADP check sees ONE season: the peak-TOTAL one picked in computeGrandTotal. The
+ *     season that stresses humidity control most can be another. Room 75°F/50%, 1000 CFM
+ *     OA, BF 0.1; summer RSH 150k (OA 104°F/30%) vs monsoon RSH 100k (OA 92°F/75%), RLH 25k:
+ *     summer total 230k > monsoon 220k, so summer is checked (textbook ADP 52.3°F) but
+ *     monsoon needs 49.1°F — a 50°F plant passes the checked season and misses the other.
  *   • adpGap bands: 'marginal' = plant ADP 0–3°F WARMER than required, 'yes' includes
  *     a gap of exactly 0. Each °F of shortfall raises the room ≈ 1.4–2.0 %RH at 70°F.
  *
