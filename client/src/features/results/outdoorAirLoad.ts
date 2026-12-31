@@ -5,6 +5,20 @@
  * Reference: ASHRAE Handbook — Fundamentals (2021), Chapter 18
  *            ASHRAE 62.1-2022, Section 6.2 (Ventilation Rate Procedure)
  *
+ * ── CHANGELOG v2.2 ────────────────────────────────────────────────────────────
+ *
+ *   The season defaults for missing outdoor data now come from outdoorConditions.ts
+ *   (shared with psychroStatePoints.ts and seasonalLoads.ts). Same values as before.
+ *   The result carries `outdoorDefaulted`, so a caller can tell when the outdoor
+ *   condition was supplied by the built-in table rather than read from the climate slice.
+ *   Removed a stale @ts-ignore on the AIR_MASS_FACTOR import: it suppressed nothing and
+ *   would have hidden a renamed export.
+ *
+ *   NOT CHANGED (review): a missing / NaN / negative freshAirCFM is a zero load with no
+ *   warning. oaLatent is floored at 0 for dry outdoor air while oaTotal credits the drying
+ *   (hot-dry 100°F/10%RH, 1000 CFM: +27,000 sensible, oaLatent 0, oaTotal ≈ +1,450), so the
+ *   ESHF in computeEshf never sees that credit.
+ *
  * ── CHANGELOG v2.1 ────────────────────────────────────────────────────────────
  *
  *   MED-OA-01 FIX — altCf removed from public API; derived internally from elevation.
@@ -53,7 +67,6 @@
  *   Positive = load ON coil (outdoor hotter / more humid → cooling load)
  *   Negative = benefit (outdoor cooler / drier → potential economiser)
  */
-
 import {
   calculateGrains,
   calculateEnthalpy,
@@ -62,12 +75,8 @@ import {
   altitudeCorrectionFactor,
 } from '../../utils/psychro';
 
-// @ts-ignore - Ignore missing types until heatingHumid.js is converted
 import { AIR_MASS_FACTOR } from '../../constants/ashrae';
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Types
-// ─────────────────────────────────────────────────────────────────────────────
+import { resolveOutdoorCondition } from './outdoorConditions';
 
 export type Season = 'summer' | 'monsoon' | 'winter';
 
@@ -89,25 +98,12 @@ export interface OutdoorAirResult {
   hOut: number; // outdoor air enthalpy (BTU/lb)
   hIn: number; // indoor air enthalpy (BTU/lb)
   methodNote: string; // reminder that oaTotal is authoritative for coil sizing
+  /** true when the outdoor dry-bulb or RH came from the built-in defaults, not the climate slice (v2.2) */
+  outdoorDefaulted?: boolean;
 }
 
 export type AllSeasonsOutdoorAirLoads = Record<Season, OutdoorAirResult>;
 
-// ── Main export ───────────────────────────────────────────────────────────────
-
-/**
- * calculateOutdoorAirLoad
- *
- * Computes the sensible, latent, and total enthalpy load imposed on the
- * AHU coil by conditioning the required outdoor air quantity.
- *
- * @param freshAirCFM   - outdoor air CFM (Ez-corrected, from airQuantities.ts)
- * @param climate       - full climate Redux state (state.climate)
- * @param season        - 'summer' | 'monsoon' | 'winter'
- * @param dbInF         - room design dry-bulb (°F)
- * @param rhIn          - room design relative humidity (%)
- * @param elevation     - site elevation (ft). altCf is derived internally.
- */
 export const calculateOutdoorAirLoad = (
   freshAirCFM: number | null | undefined,
   climate: ClimateState | null | undefined,
@@ -139,26 +135,13 @@ export const calculateOutdoorAirLoad = (
   const rhInNum = typeof rhIn === 'string' ? parseFloat(rhIn) : rhIn;
   const elevationNum = typeof elevation === 'string' ? parseFloat(elevation) : elevation;
 
-  // altCf derived internally — guarantees oaTotal and Cs/Cl use the same
-  // site pressure basis. Passing elevation once is the single source of truth.
   const altCf = altitudeCorrectionFactor(elevationNum);
   const Cs = sensibleFactor(elevationNum);
   const Cl = latentFactor(elevationNum);
 
-  // ── Outdoor conditions ────────────────────────────────────────────────────
- // Season-appropriate defaults — only fire when the field is absent from the
-  // climate slice (e.g. partial form save). Using 40% for monsoon understates
-  // grOut, oaEnthalpyDelta, oaTotal, and can suppress monsoon as peakCoolingSeason.
-  const SEASON_DB_DEFAULTS: Record<Season, number> = { summer: 95, monsoon: 92, winter: 45 };
-  const SEASON_RH_DEFAULTS: Record<Season, number> = { summer: 40, monsoon: 75, winter: 30 };
-
-  const outdoor  = climate?.outside?.[season] ?? {};
-  const dbOut = isNaN(parseFloat(String(outdoor.db)))
-    ? SEASON_DB_DEFAULTS[season]
-    : parseFloat(String(outdoor.db));
-  const rhOut = isNaN(parseFloat(String(outdoor.rh)))
-    ? SEASON_RH_DEFAULTS[season]
-    : parseFloat(String(outdoor.rh));
+  // Outdoor design condition — shared resolver (v2.2). Season-appropriate built-in defaults
+  // apply only when the climate field is missing (e.g. a partial form save); see outdoorConditions.ts.
+  const { db: dbOut, rh: rhOut, dbDefaulted, rhDefaulted } = resolveOutdoorCondition(climate, season);
 
   const grOut = calculateGrains(dbOut, rhOut, elevationNum);
   const hOut = calculateEnthalpy(dbOut, grOut);
@@ -176,10 +159,6 @@ export const calculateOutdoorAirLoad = (
   const oaLatentSigned = Math.round(rawLatent);
 
   // ── Total enthalpy-based OA load (authoritative for coil sizing) ──────────
-  // oaTotal differs from (oaSensible + oaLatent) because the Cs/Cl method
-  // linearises the latent contribution (0.68 × Δgr) while the enthalpy method
-  // uses h = 0.240t + W(1061 + 0.444t). Use oaTotal for coil selection;
-  // oaSensible + oaLatent are for display breakdown only.
   const oaEnthalpyDelta = hOut - hIn;
   const oaTotal = Math.round(freshAirCFM * AIR_MASS_FACTOR * altCf * oaEnthalpyDelta);
 
@@ -197,17 +176,10 @@ export const calculateOutdoorAirLoad = (
     hIn: parseFloat(hIn.toFixed(2)),
     methodNote:
       'Use oaTotal for coil capacity sizing. oaSensible + oaLatent are for display breakdown only.',
+    outdoorDefaulted: dbDefaulted || rhDefaulted,
   };
 };
 
-// ── Per-season convenience wrapper ───────────────────────────────────────────
-
-/**
- * calculateAllSeasonOALoads
- *
- * Runs calculateOutdoorAirLoad() for all three seasons in one call.
- * Consumed by rdsSelector.ts.
- */
 export const calculateAllSeasonOALoads = (
   freshAirCFM: number | null | undefined,
   climate: ClimateState | null | undefined,
@@ -216,9 +188,6 @@ export const calculateAllSeasonOALoads = (
   elevation: number | string = 0
 ): AllSeasonsOutdoorAirLoads => {
   const seasons: Season[] = ['summer', 'monsoon', 'winter'];
-
-  // Type assertion here because Object.fromEntries typing isn't always smart enough
-  // to infer that we strictly created an AllSeasonsOutdoorAirLoads.
   return Object.fromEntries(
     seasons.map((season) => [
       season,

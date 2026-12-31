@@ -6,6 +6,37 @@
  *            ASHRAE 62.1-2022 (Ventilation Rate Procedure)
  *            ISPE Baseline Guide Vol.5 — Pharmaceutical Cleanrooms
  *            GMP Annex 1:2022 §4.23 — HVAC safety margins
+ *
+ * ── CHANGELOG v2.4 ────────────────────────────────────────────────────────────
+ *
+ *   FIX-SL-05 Outdoor design conditions come from outdoorConditions.ts, shared with
+ *     outdoorAirLoad.ts and psychroStatePoints.ts. This file had its own copy: a 95°F
+ *     dry-bulb default for EVERY season and a { db:95, rh:40 } fallback object that
+ *     bypassed the season-aware RH default of WARN-SL-02. With the winter climate
+ *     missing, infiltration saw a 95°F "winter" here while outdoorAirLoad used 45°F.
+ *         climate data missing    before (this file)    now (all three files)
+ *         winter key absent         95°F / 40%            45°F / 30%
+ *         monsoon key absent        95°F / 40%            92°F / 75%
+ *         winter db blank           95°F / 30%            45°F / 30%
+ *     Unchanged whenever the climate fields are present.
+ *   FIX-SL-06 LOG_SL now defaults to false: the trace (a console group per season and about
+ *     a dozen lines per room per recalculation) is for debugging. Defaulted outdoor data,
+ *     designTemp and designRH now warn UNCONDITIONALLY (they used to share the trace flag).
+ *
+ *   OPEN ITEMS (not changed — they change numbers, so they need your decision):
+ *   • ersh = raw sensible × safetyMult × gmpSafetyMult but erlh = raw latent. computeEshf and
+ *     computeReheat build the humidity-control check from these, so a sensible-only margin
+ *     lifts the ESHF and makes humidity control look easier than the real room is:
+ *       room 75°F/50%, raw 70k sensible + 30k latent:  required ADP 45.1°F
+ *                                       × 1.15 (10% safety + 5% duct):  47.3°F
+ *                                       × 1.4375 (pharma, × 1.25 GMP):  49.6°F
+ *     Margins belong in capacity, not in the ratio. rawSensible / rawLatent are already returned.
+ *   • Silent defaults still in place: designTemp invalid → 72°F, designRH invalid → 50%
+ *     (computeRdsRow falls back to humidificationTarget instead), people count blank → 0,
+ *     equipment diversity blank → 0.75 (a 25% load cut).
+ *   • Citations: ISPE Baseline Guide Vol. 5 is Commissioning & Qualification; sterile-facility
+ *     HVAC is in Vol. 3 and the ISPE HVAC Good Practice Guide. Not confirmed: that Annex 1
+ *     §4.23 prescribes an HVAC safety margin, or the 1.25 PROCESS_SAFETY_FACTOR.
 // ── CHANGELOG v2.3 ────────────────────────────────────────────────────────────
 //
 //   CRIT-SL-03 FIX — safetyFactor `|| 10` replaced with null-coalescing guard.
@@ -68,32 +99,6 @@
  *     For any room with designRH = 0 (battery dry rooms, pharma dry-powder,
  *     Li-ion cell assembly), rhIn was silently set to 50%RH.
  *
- *     Impact cascade for a 1%RH battery dry room designed at 0%RH input:
- *       grIn (indoor humidity ratio):
- *         Correct at 0%: ~1.1 gr/lb
- *         Corrupted at 50%: ~54 gr/lb  (50× too high)
- *
- *       infilLat (infiltration latent load):
- *         Correct: Cl × CFM × max(0, grOut − 1.1) → small positive (cooling) or 0
- *         Corrupted: Cl × CFM × max(0, grOut − 54) → 0 (phantom latent load removed,
- *         but grIn used as the basis for all downstream moisture calcs is wrong)
- *
- *       erlh (effective room latent heat):
- *         Corrupted grIn flows into coil SHR selection, humidification delta,
- *         and all psychroStatePoints moisture calculations.
- *
- *       MOST CRITICAL — heatingHumid.ts humidDeltaGr:
- *         humidDeltaGr = max(0, humidGrTarget − mixedAirGr)
- *         With corrupted grIn ≈ 54 gr/lb and winterGrOut ≈ 10 gr/lb:
- *           humidDeltaGr = max(0, 54 − 10) = 44 gr/lb  ← wrong, room is a DRY room
- *         But the REAL target for a 1%RH room is 1.1 gr/lb:
- *           humidDeltaGr = max(0, 1.1 − 10) = 0 → humidifier sized to ZERO
- *           (because grIn at 50%RH > winterGrOut, so no humidification "needed")
- *
- *         Result: the Li-ion dry room humidifier is never sized. The single most
- *         critical piece of mechanical equipment in the facility is missing from
- *         all output — silently, with no error or warning.
- *
  *     Fix: identical null guard already used correctly in rdsSelector.ts:
  *       const raRH = room.designRH != null ? parseFloat(room.designRH) : 50;
  *     Applied consistently here: 0 passes through correctly; only null/undefined
@@ -149,6 +154,7 @@
 import { calculateGrains } from '../../utils/psychro';
 import { cToF, KW_TO_BTU_HR } from '../../utils/units';
 import ASHRAE from '../../constants/ashrae';
+import { resolveOutdoorCondition } from './outdoorConditions';
 import {
   calcTotalEnvelopeGain,
   EnvelopeElements,
@@ -226,11 +232,14 @@ export interface SeasonalLoadResult {
 }
 
 // ── Diagnostic logging ──────────────────────────────────────────────────────
-const LOG_SL = true;
+// LOG_SL gates the TRACE (_log, console.group) and the informational DIAG warnings.
+// v2.4: false by default. Data-quality problems that change the numbers use _warnAlways.
+const LOG_SL = false;
 
 const _log  = (...a: any[]) => { if (LOG_SL) console.log ('[seasonalLoads]',   ...a); };
 const _warn = (...a: any[]) => { if (LOG_SL) console.warn('[seasonalLoads] ⚠', ...a); };
 const _err  = (...a: any[]) =>               console.error('[seasonalLoads] ✗', ...a);
+const _warnAlways = (...a: any[]) =>         console.warn ('[seasonalLoads] ⚠', ...a);
 
 const _badNum = (val: any, field: string): boolean => {
   if (typeof val !== 'number' || !isFinite(val)) {
@@ -296,28 +305,20 @@ export const calculateSeasonLoad = (
   const inf = env.infiltration || {};
 
   // ── Outdoor conditions ──────────────────────────────────────────────────────
- const outdoor = climate?.outside?.[season] || { db: 95, rh: 40 };
- // DIAG-SL-01: detect climate fallback — if all three seasons fall back,
-// grOut will be identical → infilSens/infilLat season-invariant → flat ERSH.
-// Root cause: climate slice not populated before RDS calculation fires.
-if (!climate?.outside?.[season]) {
-  _warn(
-    `DIAG-SL-01 [${season}]: climate.outside.${season} absent — using hardcoded ` +
-    `fallback { db:95, rh:40 }. If all seasons fallback, outdoor Δgr and ΔT are ` +
-    `identical across seasons, making ERSH artificially flat. ` +
-    `Check climateSlice — seasons must be populated before RDS recalculates.`
-  );
-}
-const dbOut   = parseDef(outdoor?.db, 95);
-// Season-appropriate RH defaults — only fire when rh field is absent from the
-// climate slice (e.g. progressive form save where DB was entered but RH was not).
-// 0% RH is never a valid default: it zeros out grOut and eliminates all latent
-// infiltration load, which is the dominant load component in monsoon.
-const ambRH   = parseDef(
-  outdoor?.rh,
-  season === 'monsoon' ? 75 : season === 'winter' ? 30 : 40
-);
- 
+  // v2.4: shared resolver (outdoorConditions.ts). DIAG-SL-01: a defaulted outdoor condition
+  // makes outdoor ΔT and Δgr (and so infiltration) season-invariant or simply invented —
+  // check climateSlice: all three seasons must be populated before the RDS recalculates.
+  const outdoorCond = resolveOutdoorCondition(climate, season);
+  if (outdoorCond.dbDefaulted || outdoorCond.rhDefaulted) {
+    _warnAlways(
+      `DIAG-SL-01 [${season}]: outdoor ` +
+      `${[outdoorCond.dbDefaulted && 'dry-bulb', outdoorCond.rhDefaulted && 'RH'].filter(Boolean).join(' and ')} ` +
+      `missing from climate.outside.${season} — using built-in default ` +
+      `${outdoorCond.db}°F / ${outdoorCond.rh}%RH, NOT project data.`
+    );
+  }
+  const dbOut = outdoorCond.db;
+  const ambRH = outdoorCond.rh;
 
   // Outdoor grains at site elevation (not sea level — Patm affects humidity ratio).
   const grOut = calculateGrains(dbOut, ambRH, elevation);
@@ -327,12 +328,18 @@ const ambRH   = parseDef(
   // invalid input — fall back to 72°F if not set.
   const dbInFRaw = cToF(room.designTemp);
   const dbInF = dbInFRaw === null ? 72 : dbInFRaw;
+  if (dbInFRaw === null) {
+    _warnAlways(`[${season}]: room.designTemp="${room.designTemp}" is not a number — using the 72°F default.`);
+  }
 
   // CRIT-SL-01 FIX: null-coalescing guard replaces || 50 pattern.
   // room.designRH != null preserves 0 (0 != null is true in JS).
   // Only null or undefined falls back to the 50%RH default.
   const parsedRhIn = parseFloat(String(room.designRH));
   const rhIn = !isNaN(parsedRhIn) ? parsedRhIn : 50;
+  if (isNaN(parsedRhIn)) {
+    _warnAlways(`[${season}]: room.designRH="${room.designRH}" is not a number — using the 50%RH default.`);
+  }
 
   const grIn = calculateGrains(dbInF, rhIn, elevation);
   if (_badNum(grOut, `grOut[${season}]`)) { /* logged */ }

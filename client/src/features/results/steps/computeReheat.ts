@@ -3,6 +3,14 @@
  * STEP 4c / STEP7-01 — Reheater sizing, revised supply air, and coolingCapTR.
  *
  * Changelog incorporated:
+ *   v2.13 — FIX-RH-05 [HIGH] minESHF applied (1 − BF) to the SENSIBLE term only.
+ *     The supply air leaves the coil at ADP + BF × (entering − ADP), so the temperature AND
+ *     the humidity difference it can absorb in the room both carry (1 − BF), and it cancels:
+ *     minESHF is the sensible fraction of the line room → ADP — the same S(adp) that
+ *     psychro.calculateRequiredADP inverts — and does not depend on BF. As coded it FELL as BF
+ *     rose. Room 75°F/50%, ADP 50°F: S = 0.779; coded 0.770 / 0.761 / 0.750 at BF 0.05 / 0.10 /
+ *     0.15, which understated reheat by 15% / 29% / 44% (70k sensible + 30k latent).
+ *
  *   CRIT-RDS-04 (v2.12) — Dry-coil guard added BEFORE the reheat formula.
  *     When grADP_sat > grIn: Math.max(0, grIn − grADP_sat) = 0 collapses
  *     minESHF to 1.0, so (1 − minESHF) = 0 and reheatBTU → Infinity.
@@ -14,7 +22,18 @@
  *     silently disabling reheat for rooms with significant latent load served
  *     by a warm ADP. roomESHF < minESHF − 0.001 is sufficient.
  *
- * Reference: ASHRAE HOF 2021 Ch.18 §17.3
+ * OPEN ITEMS (not changed here — they change numbers):
+ *   • ONE season and equipment ON only. seasonResults.ershOff_* / erlhOff_* are computed but never
+ *     read here, yet reheat is a part-load problem: room 75°F/50%, ADP 50°F, BF 0.1, 25k latent —
+ *     equipment ON (100k sensible) needs 0 BTU/hr, equipment OFF (60k sensible) needs ≈ 28k BTU/hr.
+ *   • The DECISION uses raw loads (roomESHF) but the AMOUNT uses margin-inflated ERSH
+ *     (× 1.15, × 1.4375 pharma): reheatRequired can be true with reheatBTU = 0, and the margin makes
+ *     the ratio look better than the real room. Use one basis, the raw loads.
+ *   • Reheat is added to revisedGrandTotal and so to coolingCapTR, which is right when the reheat comes from a
+ *     separate heat source. coolingCapTR is built from grandTotal (it includes the supply-fan heat), not from
+ *     coilLoadBTU, so the draw-through exclusion in computeGrandTotal (HIGH-RDS-02) does not reach the TR figure.
+ *
+ * Reference: ASHRAE HOF 2021 Ch.18 §17.3   [citation to verify]
  */
 
 import { KW_TO_BTU_HR } from '../../../utils/units';
@@ -76,13 +95,14 @@ export function computeReheat(
   // avoids recomputing calculateGrains here).
   const minESHFNum   = Cs * supplyDT;
   const grDeltaMinESHF = Math.max(0, peakCalcs.grIn - grADP_sat);
-  const minESHFDenom = minESHFNum + Cl * grDeltaMinESHF;
+  // v2.13: latent term carries (1 − bf) too — see the header. minESHF = S(adp), independent of BF.
+  const minESHFDenom = minESHFNum + Cl * (1 - bf) * grDeltaMinESHF;
   const minESHF      = supplyDT > 0 && minESHFDenom > 0 ? minESHFNum / minESHFDenom : 1.0;
 
   _log(
     `STEP7-01: minESHF — sensible_term=Cs×supplyDT=${Cs.toFixed(4)}×${supplyDT.toFixed(3)}=${minESHFNum.toFixed(3)}` +
     ` | grDelta=max(0,${peakCalcs.grIn?.toFixed(2)}-${grADP_sat?.toFixed(2)})=${grDeltaMinESHF.toFixed(3)}gr/lb` +
-    ` | latent_term=Cl×grDelta=${Cl.toFixed(4)}×${grDeltaMinESHF.toFixed(3)}=${(Cl * grDeltaMinESHF).toFixed(3)}` +
+    ` | latent_term=Cl×(1-bf)×grDelta=${Cl.toFixed(4)}×${(1 - bf).toFixed(3)}×${grDeltaMinESHF.toFixed(3)}=${(Cl * (1 - bf) * grDeltaMinESHF).toFixed(3)}` +
     ` | denom=${minESHFDenom.toFixed(4)}` +
     ` → minESHF=${minESHFNum.toFixed(3)}/${minESHFDenom.toFixed(3)}=${minESHF.toFixed(4)}` +
     `${supplyDT <= 0 || minESHFDenom <= 0 ? ' [FALLBACK=1.0]' : ''}`
@@ -129,9 +149,6 @@ export function computeReheat(
 
   if (grADP_sat > peakCalcs.grIn) {
     // CRIT-RDS-04: Dry-coil guard.
-    // ADP surface is above the room dew point — no condensation, no latent removal.
-    // Math.max(0, grIn − grADP_sat) = 0, so minESHF = 1.0 and (1 − minESHF) = 0,
-    // making the reheat formula divide by zero → Infinity. Short-circuit to 0.
     reheatRequired = false;
     reheatBTU = 0;
     _warn(

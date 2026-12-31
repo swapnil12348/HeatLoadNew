@@ -5,6 +5,11 @@
  * Reference: ASHRAE Handbook — Fundamentals (2021), Chapter 1 (Psychrometrics)
  *            ASHRAE Handbook — Fundamentals (2021), Chapter 18 (Load Calc)
  *
+ * ── CHANGELOG v2.3 ────────────────────────────────────────────────────────────
+ *
+ *   The season defaults for missing outdoor data now come from outdoorConditions.ts
+ *   (shared with outdoorAirLoad.ts and seasonalLoads.ts). Same values as before.
+ *
  * ── CHANGELOG v2.2 ────────────────────────────────────────────────────────────
  *
  *   FIX PSP-04 [HIGH] coil SHR used the RETURN-AIR state as the coil entering state.
@@ -86,6 +91,7 @@ import {
   calculateWetBulb,
   calculateRH,
 } from '../../utils/psychro';
+import { resolveOutdoorCondition } from './outdoorConditions';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Types
@@ -186,16 +192,9 @@ export const calculatePsychroStatePoints = (
   elevation: number = 0
 ): PsychroStateResult => {
   // ── 1. Ambient / outdoor ───────────────────────────────────────────────────
- // Season-appropriate defaults — only fire when the field is absent.
-  // Using 95°F/40%RH for monsoon or winter produces wrong ambient and
-  // mixed-air state points on the psychrometric chart.
-  const SEASON_DB_DEF: Record<Season, number> = { summer: 95, monsoon: 92, winter: 45 };
-  const SEASON_RH_DEF: Record<Season, number> = { summer: 40, monsoon: 75, winter: 30 };
-  const outdoor  = climate?.outside?.[season] ?? {};
-  const ambDB = isNaN(parseFloat(String(outdoor.db)))
-    ? SEASON_DB_DEF[season] : parseFloat(String(outdoor.db));
-  const ambRH = isNaN(parseFloat(String(outdoor.rh)))
-    ? SEASON_RH_DEF[season] : parseFloat(String(outdoor.rh));
+  // Outdoor design condition — shared resolver (v2.3). Season-appropriate built-in defaults
+  // apply only when the climate field is missing; see outdoorConditions.ts.
+  const { db: ambDB, rh: ambRH } = resolveOutdoorCondition(climate, season);
   const ambGr = calculateGrains(ambDB, ambRH, elevation);
   const amb = computeStatePoint(ambDB, ambGr, elevation);
 

@@ -31,9 +31,13 @@
  *         humid OA 95°F/45%RH (112 gr/lb)   : textbook ADP 50.2°F  vs  as coded 43.0°F (7°F too cold)
  *         hot-dry OA 100°F/10%RH (28 gr/lb) : textbook ADP 51.5°F  vs  as coded 51.9°F (0.4°F)
  *     So the error is conservative and large in humid climates, small in dry ones.
- *     computeGrandTotal adds the FULL OA total on top of ERSH + ERLH, which suggests those
- *     are plain room loads; seasonalLoads.ts will settle it.
- *   • The ADP check sees ONE season: the peak-TOTAL one picked in computeGrandTotal. The
+ *     seasonalLoads.ts settles what ERSH / ERLH are: ERSH = raw room sensible × (1 + safety + duct)
+ *     × 1.25 (pharma), ERLH = raw latent — a margin-inflated PLAIN room load, with no BF × OA share.
+ *     The sensible-only margin also lifts the ESHF itself (room 75°F/50%, raw 70k sensible + 30k
+ *     latent: required ADP 45.1°F; × 1.15 → 47.3°F; × 1.4375 → 49.6°F), so the humidity check
+ *     should be built from rawSensible / rawLatent, which seasonalLoads already returns.
+ *   • The ADP check sees ONE season: the peak-TOTAL one picked in computeGrandTotal
+ *     (computeRdsRow calls computeEshf and computeReheat once each, with that season's loads). The
  *     season that stresses humidity control most can be another. Room 75°F/50%, 1000 CFM
  *     OA, BF 0.1; summer RSH 150k (OA 104°F/30%) vs monsoon RSH 100k (OA 92°F/75%), RLH 25k:
  *     summer total 230k > monsoon 220k, so summer is checked (textbook ADP 52.3°F) but
